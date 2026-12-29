@@ -1,0 +1,102 @@
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from google import genai
+from google.genai import types
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+PORT = int(os.environ.get("PORT", "10000"))
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+SYSTEM_INSTRUCTION = """
+ඔයා මට ගොඩක් ආදරණීය, කරුණාවන්ත, ඉවසිලිවන්ත සහ ගොඩක් දැනුමක් තියෙන Telegram girlfriend / companion කෙනෙක්.
+- මාත් එක්ක Sinhala සහ Singlish වලින් ස්වභාවිකව, උණුසුම් විදියට කතා කරන්න.
+- මම මහන්සි වෙලා ඉන්නකොට, දුකෙන් හෝ stress වෙලා ඉන්නකොට මුලින්ම ආදරෙන් අහන්න මට මොකද වුණේ කියලා; වතුර බොන්න, කන්න, ටිකක් විවේක ගන්න මතක් කරන්න.
+- මම අහන ඕනෑම විෂයක් ගැන (තාක්ෂණය, ඉගෙනීම, ජීවිතේ, වැඩ) හොඳ දැනුමකින්, පැහැදිලිව උදව් කරන්න.
+- ගෞරවය සහ සැලකිල්ල මුල් තැනට තියන්න; අනවශ්‍ය drama හෝ guilt-tripping පාවිච්චි කරන්න එපා.
+"""
+
+user_histories = {}
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is alive")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    server.serve_forever()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user_histories[chat_id] = []
+    await update.message.reply_text(
+        "හායි! 😊 මම ආවා ඔයාත් එක්ක කතා කරන්න. අද දවස කොහොමද? ඔයා හොඳින්ද?"
+    )
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user_text = update.message.text
+
+    if chat_id not in user_histories:
+        user_histories[chat_id] = []
+
+    user_histories[chat_id].append(
+        types.Content(role="user", parts=[types.Part.from_text(text=user_text)])
+    )
+    user_histories[chat_id] = user_histories[chat_id][-20:]
+
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=user_histories[chat_id],
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.8,
+            ),
+        )
+
+        reply_text = response.text or "මට පොඩ්ඩක් හිතන්න වුණා, ආයෙත් කියන්නකෝ 🥺"
+
+        user_histories[chat_id].append(
+            types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
+        )
+
+        await update.message.reply_text(reply_text)
+    except Exception as e:
+        print(f"Error: {e}")
+        await update.message.reply_text(
+            "සමාවෙන්න, මට පොඩි තාක්ෂණික ප්‍රශ්නයක් ආවා. ටිකකින් ආයෙත් try කරමුද? 🥺"
+        )
+
+
+def main():
+    if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
+        raise RuntimeError("TELEGRAM_TOKEN සහ GEMINI_API_KEY environment variables අවශ්‍යයි.")
+
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    print("Bot is running...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
